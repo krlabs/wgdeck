@@ -13,7 +13,7 @@ optdepends=('libayatana-appindicator: tray icon on KDE Plasma and GNOME'
             'systemd-resolvconf: apply DNS servers from VPN configs with systemd-resolved')
 install=wgdeck.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('12df9a8434a47ca88decb01d5c49ca67c3597c119fd57b27538de5620f027f93')
 
 check() {
     cd "$pkgname-$pkgver"
