@@ -28,4 +28,4 @@ First public release.
 - Only full tunnels and tunnels started by WGDeck are taken down when connecting;
   split tunnels such as work networks or a local `wg0` server are left running.
 
-[0.5.0]: https://github.com/kr-laboratories/wgdeck/releases/tag/v0.5.0
+[0.5.0]: https://github.com/krlabs/wgdeck/releases/tag/v0.5.0

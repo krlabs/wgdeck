@@ -8,6 +8,7 @@
 
 One window, one click, one tunnel at a time, with a real kill switch.
 
+![Made in Ukraine](https://img.shields.io/badge/made_in-ukraine-ffd700.svg?labelColor=0057b7)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2fa866)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3-3776ab?logo=python&logoColor=white)
 ![GTK](https://img.shields.io/badge/GTK-3-4a86cf?logo=gtk&logoColor=white)
@@ -77,7 +78,7 @@ Build and install a native package with the included PKGBUILD. It downloads the 
 tagged release:
 
 ```bash
-git clone https://github.com/kr-laboratories/wgdeck.git
+git clone https://github.com/krlabs/wgdeck.git
 cd wgdeck/packaging/arch
 makepkg -si
 ```
@@ -88,7 +89,7 @@ Install the dependencies with your package manager (Python 3 with PyGObject, GTK
 wireguard-tools, nftables, polkit), then:
 
 ```bash
-git clone https://github.com/kr-laboratories/wgdeck.git
+git clone https://github.com/krlabs/wgdeck.git
 cd wgdeck
 sudo make install
 ```
