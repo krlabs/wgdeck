@@ -7,20 +7,21 @@ arch=('any')
 url='https://github.com/krlabs/wgdeck'
 license=('MIT')
 depends=('python' 'python-gobject' 'gtk3' 'wireguard-tools' 'iproute2' 'nftables' 'polkit' 'systemd')
-makedepends=('make')
+makedepends=('git' 'make')
 optdepends=('libayatana-appindicator: tray icon on KDE Plasma and GNOME'
             'openresolv: apply DNS servers from VPN configs'
             'systemd-resolvconf: apply DNS servers from VPN configs with systemd-resolved')
 install=wgdeck.install
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('12df9a8434a47ca88decb01d5c49ca67c3597c119fd57b27538de5620f027f93')
+source=("git+$url.git#tag=v$pkgver?signed")
+sha256sums=('SKIP')
+validpgpkeys=('FA7B7EC50167FD387F34B88D45980CC4152FD9A5') # Vitaly Krasheninin <vitaly@krasheninin.tech>
 
 check() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname"
     make check
 }
 
 package() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname"
     make DESTDIR="$pkgdir" install
 }

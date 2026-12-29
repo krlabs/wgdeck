@@ -6,6 +6,7 @@ pkgbase = wgdeck
 	install = wgdeck.install
 	arch = any
 	license = MIT
+	makedepends = git
 	makedepends = make
 	depends = python
 	depends = python-gobject
@@ -18,7 +19,8 @@ pkgbase = wgdeck
 	optdepends = libayatana-appindicator: tray icon on KDE Plasma and GNOME
 	optdepends = openresolv: apply DNS servers from VPN configs
 	optdepends = systemd-resolvconf: apply DNS servers from VPN configs with systemd-resolved
-	source = wgdeck-0.5.0.tar.gz::https://github.com/krlabs/wgdeck/archive/refs/tags/v0.5.0.tar.gz
-	sha256sums = 12df9a8434a47ca88decb01d5c49ca67c3597c119fd57b27538de5620f027f93
+	source = git+https://github.com/krlabs/wgdeck.git#tag=v0.5.0?signed
+	validpgpkeys = FA7B7EC50167FD387F34B88D45980CC4152FD9A5
+	sha256sums = SKIP
 
 pkgname = wgdeck

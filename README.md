@@ -77,9 +77,11 @@ open, click once, and forget about.
 ### Arch Linux — recommended
 
 Build and install a native package with the included PKGBUILD. It downloads the latest
-tagged release:
+tagged release and checks its signature, so import the signing key first
+(see [Verifying releases](#verifying-releases)):
 
 ```bash
+curl -s https://github.com/krlabs.gpg | gpg --import
 git clone https://github.com/krlabs/wgdeck.git
 cd wgdeck/packaging/arch
 makepkg -si
@@ -205,6 +207,23 @@ manage WireGuard directly.
 
 Found a security issue? Please follow [SECURITY.md](SECURITY.md) instead of opening a
 public issue.
+
+## Verifying releases
+
+Release tags are signed with the maintainer's OpenPGP key, kept on a hardware token:
+
+```
+Vitaly Krasheninin <vitaly@krasheninin.tech>
+FA7B 7EC5 0167 FD38 7F34  B88D 4598 0CC4 152F D9A5
+```
+
+The PKGBUILD checks this signature automatically. To verify a tag by hand:
+
+```bash
+curl -s https://github.com/krlabs.gpg | gpg --import
+git clone https://github.com/krlabs/wgdeck.git && cd wgdeck
+git tag -v v0.5.0
+```
 
 ## Files
 
