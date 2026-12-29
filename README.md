@@ -10,6 +10,7 @@ All your tunnels in one window: connect in one click, see what is happening,
 and stay protected with a built-in kill switch.
 
 ![Made in Ukraine](https://img.shields.io/badge/made_in-ukraine-ffd700.svg?labelColor=0057b7)
+[![AUR version](https://img.shields.io/aur/version/wgdeck?logo=archlinux&label=AUR)](https://aur.archlinux.org/packages/wgdeck)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2fa866)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3-3776ab?logo=python&logoColor=white)
 ![GTK](https://img.shields.io/badge/GTK-3-4a86cf?logo=gtk&logoColor=white)
@@ -74,11 +75,18 @@ open, click once, and forget about.
 > **Requirements:** Linux with systemd and polkit, Python 3, GTK 3, `wireguard-tools`,
 > `nftables`. WGDeck is developed and tested on Arch Linux.
 
-### Arch Linux — recommended
+### Arch Linux (AUR) — recommended
 
-Build and install a native package with the included PKGBUILD. It downloads the latest
-tagged release and checks its signature, so import the signing key first
-(see [Verifying releases](#verifying-releases)):
+```bash
+yay -S wgdeck        # or: paru -S wgdeck
+```
+
+The PKGBUILD verifies the signature of the release tag. AUR helpers offer to import the
+signing key automatically; see [Verifying releases](#verifying-releases).
+
+### Arch Linux, from this repository
+
+The same PKGBUILD is included here. Import the signing key first:
 
 ```bash
 curl -s https://github.com/krlabs.gpg | gpg --import
