@@ -4,9 +4,10 @@
 
 # WGDeck
 
-**A lightweight WireGuard client for Linux, built for people who don't run NetworkManager.**
+**A simple, lightweight desktop client for WireGuard on Linux.**
 
-One window, one click, one tunnel at a time, with a real kill switch.
+All your tunnels in one window: connect in one click, see what is happening,
+and stay protected with a built-in kill switch.
 
 ![Made in Ukraine](https://img.shields.io/badge/made_in-ukraine-ffd700.svg?labelColor=0057b7)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2fa866)](LICENSE)
@@ -22,16 +23,17 @@ One window, one click, one tunnel at a time, with a real kill switch.
 
 ## Why WGDeck
 
-Most WireGuard GUIs on Linux either depend on NetworkManager, ship a whole browser engine
-for one window, or quietly let you bring up two full tunnels at once and break your
-connection. WGDeck takes a different approach:
+WireGuard itself is wonderfully simple, but managing many tunnels from the terminal is
+not always convenient. WGDeck was made to be the everyday tool for that job: something you
+open, click once, and forget about.
 
-- **Built on `wg-quick`.** No NetworkManager, no daemon of its own, nothing new to learn.
-  If a tunnel works with `wg-quick up`, it works in WGDeck.
-- **Small.** About 90 MB while the window is open, nothing at all once you close it.
+- **Built on `wg-quick`.** WGDeck uses the standard WireGuard tools and works on any
+  setup, with or without NetworkManager. If a tunnel works with `wg-quick up`, it works
+  in WGDeck.
+- **Light.** About 90 MB while the window is open, and nothing at all once you close it.
   The tunnel lives in the kernel and keeps running.
-- **Safe by design.** The window runs as your user. Everything that needs root goes
-  through a small, separate helper that never hands private keys back to the UI and
+- **Careful with security.** The window runs as your user. Everything that needs root goes
+  through a small, separate helper that never hands private keys back to the window and
   refuses to run commands from imported configs.
 
 ## Features
