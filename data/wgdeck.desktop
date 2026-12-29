@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WGDeck
+GenericName=WireGuard Client
+Comment=Manage WireGuard tunnels with a kill switch
+Comment[uk]=Керування тунелями WireGuard із kill switch
+Exec=wgdeck
+Icon=wgdeck
+Categories=Network;
+Keywords=vpn;wireguard;wg-quick;killswitch;
+StartupWMClass=wgdeck

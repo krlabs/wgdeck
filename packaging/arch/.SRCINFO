@@ -1,0 +1,24 @@
+pkgbase = wgdeck
+	pkgdesc = Lightweight WireGuard client with kill switch and tray, built on wg-quick (no NetworkManager)
+	pkgver = 0.5.0
+	pkgrel = 1
+	url = https://github.com/kr-laboratories/wgdeck
+	install = wgdeck.install
+	arch = any
+	license = MIT
+	makedepends = make
+	depends = python
+	depends = python-gobject
+	depends = gtk3
+	depends = wireguard-tools
+	depends = iproute2
+	depends = nftables
+	depends = polkit
+	depends = systemd
+	optdepends = libayatana-appindicator: tray icon on KDE Plasma and GNOME
+	optdepends = openresolv: apply DNS servers from VPN configs
+	optdepends = systemd-resolvconf: apply DNS servers from VPN configs with systemd-resolved
+	source = wgdeck-0.5.0.tar.gz::https://github.com/kr-laboratories/wgdeck/archive/refs/tags/v0.5.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = wgdeck

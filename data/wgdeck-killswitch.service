@@ -1,0 +1,15 @@
+[Unit]
+Description=WGDeck kill switch: block traffic outside WireGuard
+DefaultDependencies=no
+After=local-fs.target nftables.service iptables.service
+Before=network-pre.target
+Wants=network-pre.target
+ConditionPathExists=/etc/wgdeck/killswitch.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/wgdeck/killswitch.nft
+
+[Install]
+WantedBy=sysinit.target

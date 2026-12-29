@@ -1,0 +1,8 @@
+// WGDeck: у своєму активному сеансі пароль не потрібен.
+// Якщо в налаштуваннях WGDeck увімкнути пароль, з'явиться
+// /etc/polkit-1/rules.d/49-wgdeck.rules: він читається раніше й вимагає пароль.
+polkit.addRule(function(action, subject) {
+    if (action.id == "ua.wgdeck.helper" && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

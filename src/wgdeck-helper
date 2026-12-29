@@ -1,0 +1,553 @@
+#!/usr/bin/python3 -I
+"""Root-частина WGDeck.
+
+Запускається один раз через pkexec і живе, доки відкрите вікно: читає
+JSON-запити зі stdin, відповідає рядками JSON у stdout. Ключів назовні не віддає.
+Імпорт приймає лише відомі поля WireGuard: PostUp, PreDown та інші команди
+відкидаються, бо wg-quick виконав би їх від root.
+"""
+import base64
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+ROOT = ""
+CONF_DIR = ROOT + "/etc/wireguard"
+TRASH = CONF_DIR + "/.wgdeck-trash"
+ETC_DIR = ROOT + "/etc/wgdeck"
+SETTINGS = ETC_DIR + "/settings.json"
+KS_FILE = ETC_DIR + "/killswitch.nft"
+RUN_DIR = ROOT + "/run/wgdeck"
+POLKIT_RULE = ROOT + "/etc/polkit-1/rules.d/49-wgdeck.rules"
+UNIT = "wgdeck-killswitch.service"
+DEFAULTS = {"killswitch": False, "allow_lan": True, "use_dns": True}
+DNS_RE = re.compile(r"(?im)^[ \t]*DNS[ \t]*=.*(?:\n|$)")
+ENV = {"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LC_ALL": "C"}
+NAME_RE = re.compile(r"^[a-zA-Z0-9_=+.-]{1,64}$")
+IFACE_MAX = 15
+MAX_CONF = 64 * 1024
+TITLE_TAG = "# WGDeck: "
+
+
+class Fail(Exception):
+    pass
+
+
+LANG = "uk"
+EN = {
+    "{}: код {}": "{}: exit code {}",
+    "Неприпустима назва: {!r}": "Invalid name: {!r}",
+    "некоректний ключ": "invalid key",
+    "некоректна адреса {}": "invalid address {}",
+    "некоректний DNS {}": "invalid DNS {}",
+    "некоректне число {}": "invalid number {}",
+    "некоректний Endpoint": "invalid Endpoint",
+    "файл завеликий": "file is too large",
+    "це не конфіг WireGuard": "not a WireGuard config",
+    "немає PrivateKey або Address": "PrivateKey or Address is missing",
+    "немає повної секції [Peer]": "no complete [Peer] section",
+    "У профілі є DNS, а resolvconf не встановлено. Встанови openresolv (або systemd-resolvconf, якщо працює "
+    "systemd-resolved) чи вимкни «DNS із конфігів VPN» у налаштуваннях.":
+        "The profile sets DNS, but resolvconf is not installed. Install openresolv (or systemd-resolvconf "
+        "if systemd-resolved is running), or turn off \"DNS from VPN configs\" in Settings.",
+    "Не вдалося визначити адреси серверів: {}. До них kill switch не пропустить.":
+        "Could not resolve server addresses: {}. The kill switch will not let traffic reach them.",
+    "Не вдалося ввімкнути kill switch під час завантаження системи": "Could not enable the kill switch at boot",
+    "[#] {}: конфігу немає, прибираю вручну": "[#] {}: no config, removing by hand",
+    "Профілю {} немає": "Profile {} does not exist",
+    "Назва {} довша за {} символів, ядро її не прийме. Перетягни цей .conf у вікно ще раз: назва скоротиться сама.":
+        "The name {} is longer than {} characters, so the kernel will not accept it. "
+        "Drop this .conf into the window again and the name will be shortened.",
+    "вже є ({})": "already added ({})",
+    "Невідоме налаштування: {}": "Unknown setting: {}",
+}
+
+
+def _(text):
+    return EN.get(text, text) if LANG == "en" else text
+
+
+def run(*cmd, check=True):
+    p = subprocess.run(cmd, env=ENV, cwd="/", stdin=subprocess.DEVNULL, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    if check and p.returncode:
+        raise Fail(p.stdout.strip() or _("{}: код {}").format(cmd[0], p.returncode))
+    return p.stdout
+
+
+def conf_path(name, base=None):
+    if not isinstance(name, str) or not NAME_RE.match(name) or name.startswith("."):
+        raise Fail(_("Неприпустима назва: {!r}").format(name))
+    return os.path.join(base or CONF_DIR, name + ".conf")
+
+
+# ---------- розбір і перевірка конфігів ----------
+
+def _key(v):
+    try:
+        if len(v) == 44 and len(base64.b64decode(v, validate=True)) == 32:
+            return v
+    except ValueError:
+        pass
+    raise Fail(_("некоректний ключ"))
+
+
+def _nets(v):
+    out = [x.strip() for x in v.split(",") if x.strip()]
+    for x in out:
+        try:
+            ipaddress.ip_interface(x)
+        except ValueError:
+            raise Fail(_("некоректна адреса {}").format(x[:60]))
+    return ", ".join(out)
+
+
+def _dns(v):
+    out = [x.strip() for x in v.split(",") if x.strip()]
+    for x in out:
+        try:
+            ipaddress.ip_address(x)
+        except ValueError:
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$", x):
+                raise Fail(_("некоректний DNS {}").format(x[:60]))
+    return ", ".join(out)
+
+
+def _int(lo, hi):
+    def f(v):
+        if v.isascii() and v.isdigit() and lo <= int(v) <= hi:
+            return str(int(v))
+        raise Fail(_("некоректне число {}").format(v[:20]))
+    return f
+
+
+def _endpoint(v):
+    m = re.match(r"^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):(\d{1,5})$", v)
+    if not m or not 0 < int(m[2]) < 65536:
+        raise Fail(_("некоректний Endpoint"))
+    return v
+
+
+FIELDS = {
+    "interface": {"privatekey": ("PrivateKey", _key), "address": ("Address", _nets),
+                  "mtu": ("MTU", _int(576, 65535)), "dns": ("DNS", _dns), "listenport": ("ListenPort", _int(0, 65535))},
+    "peer": {"publickey": ("PublicKey", _key), "presharedkey": ("PresharedKey", _key),
+             "allowedips": ("AllowedIPs", _nets), "endpoint": ("Endpoint", _endpoint),
+             "persistentkeepalive": ("PersistentKeepalive",
+                                     lambda v: "0" if v.lower() == "off" else _int(0, 65535)(v))},
+}
+
+
+def normalize(text):
+    """Повертає (чистий текст, відкинуті поля) або кидає Fail."""
+    if len(text) > MAX_CONF:
+        raise Fail(_("файл завеликий"))
+    sections, dropped, cur = [], [], None
+    for raw in text.lstrip("\ufeff").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low in ("[interface]", "[peer]"):
+            cur = (low[1:-1], [])
+            sections.append(cur)
+            continue
+        if "=" not in line or cur is None:
+            raise Fail(_("це не конфіг WireGuard"))
+        k, v = (x.strip() for x in line.split("=", 1))
+        spec = FIELDS[cur[0]].get(k.lower())
+        if not spec:
+            if k not in dropped:
+                dropped.append(k[:30])
+            continue
+        if v:
+            cur[1].append((spec[0], spec[1](v)))
+    ifs = [dict(s[1]) for s in sections if s[0] == "interface"]
+    peers = [dict(s[1]) for s in sections if s[0] == "peer"]
+    if len(ifs) != 1 or "PrivateKey" not in ifs[0] or "Address" not in ifs[0]:
+        raise Fail(_("немає PrivateKey або Address"))
+    if not peers or any("PublicKey" not in p or "AllowedIPs" not in p for p in peers):
+        raise Fail(_("немає повної секції [Peer]"))
+    out = []
+    for kind, items in sections:
+        out.append(f"[{kind.capitalize()}]\n" + "".join(f"{k} = {v}\n" for k, v in items))
+    return "\n".join(out), dropped
+
+
+def short_name(title):
+    """NL-Alblasserdam_Alchiba -> NL-Alchiba: назва інтерфейсу до 15 символів."""
+    name = re.sub(r"[^a-zA-Z0-9_=+.-]+", "_", title).strip("_.-") or "wg"
+    if len(name) > IFACE_MAX:
+        m = re.match(r"^([A-Za-z]{2})[-_].*[-_]([A-Za-z0-9]{3,})$", name)
+        if m and not m[2].isdigit():
+            name = f"{m[1]}-{m[2]}"
+    return name[:IFACE_MAX].rstrip("_.-")
+
+
+def write_conf(path, text):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def conf_names():
+    return sorted(f[:-5] for f in os.listdir(CONF_DIR)
+                  if f.endswith(".conf") and not f.startswith(".") and NAME_RE.match(f[:-5]))
+
+
+def read_conf(name):
+    with open(conf_path(name), encoding="utf-8", errors="replace") as f:
+        return f.read(MAX_CONF + 1)
+
+
+# ---------- налаштування ----------
+
+def load_settings():
+    st = dict(DEFAULTS)
+    try:
+        with open(SETTINGS) as f:
+            st.update({k: bool(v) for k, v in json.load(f).items() if k in DEFAULTS})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return st
+
+
+def save_settings(st):
+    os.makedirs(ETC_DIR, 0o755, exist_ok=True)
+    tmp = SETTINGS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SETTINGS)
+
+
+def has_resolvconf():
+    return bool(shutil.which("resolvconf", path=ENV["PATH"]))
+
+
+def runtime_conf(name, keep_dns):
+    """Копія профілю в /run, з якої wg-quick піднімає і вимикає тунель."""
+    text = read_conf(name)
+    if not keep_dns:
+        text = DNS_RE.sub("", text)
+    elif DNS_RE.search(text) and not has_resolvconf():
+        raise Fail(_("У профілі є DNS, а resolvconf не встановлено. Встанови openresolv (або "
+                     "systemd-resolvconf, якщо працює systemd-resolved) чи вимкни «DNS із конфігів VPN» "
+                     "у налаштуваннях."))
+    os.makedirs(RUN_DIR, 0o700, exist_ok=True)
+    path = conf_path(name, RUN_DIR)
+    write_conf(path, text)
+    return path
+
+
+# ---------- kill switch ----------
+
+LAN4 = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255"
+LAN6 = "fe80::/10, fc00::/7, ff00::/8"
+
+
+def endpoints():
+    v4, v6, bad = set(), set(), []
+    for name in conf_names():
+        for value in re.findall(r"(?im)^[ \t]*Endpoint[ \t]*=[ \t]*([^\s#]+)", read_conf(name)):
+            m = re.match(r"^\[?([0-9A-Za-z.:-]+?)\]?:(\d{1,5})$", value)
+            if not m:
+                continue
+            try:
+                infos = socket.getaddrinfo(m[1], int(m[2]), type=socket.SOCK_DGRAM)
+            except OSError:
+                bad.append(m[1])
+                continue
+            for fam, *_, sa in infos:
+                (v4 if fam == socket.AF_INET else v6).add(f"{sa[0].split('%')[0]} . {m[2]}")
+    return v4, v6, bad
+
+
+def ruleset(st):
+    """Блокує вихідний трафік, крім тунелів WireGuard і з'єднань із їхніми серверами."""
+    v4, v6, bad = endpoints()
+    names = [n for n in conf_names() if len(n) <= IFACE_MAX]
+    r = ["table inet wgdeck", "delete table inet wgdeck", "table inet wgdeck {"]
+    if v4:
+        r.append("  set ep4 { type ipv4_addr . inet_service; elements = { " + ", ".join(sorted(v4)) + " } }")
+    if v6:
+        r.append("  set ep6 { type ipv6_addr . inet_service; elements = { " + ", ".join(sorted(v6)) + " } }")
+    r += ["  chain output {", "    type filter hook output priority filter; policy drop;",
+          '    oifname "lo" accept']
+    if names:
+        r.append("    oifname { " + ", ".join(f'"{n}"' for n in names) + " } accept")
+    if v4:
+        r.append("    ip daddr . udp dport @ep4 accept")
+    if v6:
+        r.append("    ip6 daddr . udp dport @ep6 accept")
+    r += ["    udp sport 68 udp dport 67 accept", "    udp sport 546 udp dport 547 accept"]
+    if st["allow_lan"]:
+        r += [f"    ip daddr {{ {LAN4} }} accept", f"    ip6 daddr {{ {LAN6} }} accept"]
+    r += ["    reject with icmpx type admin-prohibited", "  }", "}", ""]
+    return "\n".join(r), bad
+
+
+def killswitch_apply(st):
+    if not st["killswitch"]:
+        run("systemctl", "disable", UNIT, check=False)
+        run("nft", "delete", "table", "inet", "wgdeck", check=False)
+        if os.path.exists(KS_FILE):
+            os.unlink(KS_FILE)
+        return ""
+    text, bad = ruleset(st)
+    os.makedirs(ETC_DIR, 0o755, exist_ok=True)
+    write_conf(KS_FILE, text)
+    run("nft", "-f", KS_FILE)
+    log = []
+    if bad:
+        log.append(_("Не вдалося визначити адреси серверів: {}. До них kill switch не пропустить.")
+                   .format(", ".join(sorted(set(bad))[:5])))
+    if run("systemctl", "enable", UNIT, check=False).strip().startswith(("Failed", "Unit")):
+        log.append(_("Не вдалося ввімкнути kill switch під час завантаження системи"))
+    return "\n".join(log)
+
+
+def refresh_killswitch():
+    st = load_settings()
+    return killswitch_apply(st) if st["killswitch"] else ""
+
+
+POLKIT_JS = """// Створено WGDeck: перед запуском питати пароль адміністратора.
+polkit.addRule(function(action, subject) {
+    if (action.id == "ua.wgdeck.helper") {
+        return polkit.Result.AUTH_ADMIN;
+    }
+});
+"""
+
+
+# ---------- стан ----------
+
+def dump():
+    """Тунелі, якими керує WGDeck: підняті ним або такі, що забирають увесь трафік.
+
+    Тунелі з частковим AllowedIPs (робоча мережа, власний сервер wg0) не чіпаємо.
+    """
+    ifaces = {}
+    for line in run("wg", "show", "all", "dump").splitlines():
+        p = line.split("\t")
+        if len(p) == 5:
+            ifaces[p[0]] = {"name": p[0], "fwmark": p[4], "endpoint": None,
+                            "handshake": 0, "rx": 0, "tx": 0,
+                            "managed": NAME_RE.match(p[0]) is not None
+                            and os.path.exists(os.path.join(RUN_DIR, p[0] + ".conf"))}
+        elif len(p) == 9 and p[0] in ifaces:
+            i = ifaces[p[0]]
+            if {"0.0.0.0/0", "::/0"} & set(p[4].split(",")):
+                i["managed"] = True
+            if p[3] != "(none)":
+                i["endpoint"] = p[3]
+            i["handshake"] = max(i["handshake"], int(p[5]))
+            i["rx"] += int(p[6])
+            i["tx"] += int(p[7])
+    return [{k: v for k, v in i.items() if k != "managed"} for i in ifaces.values() if i["managed"]]
+
+
+def down(iface):
+    name = iface["name"]
+    if NAME_RE.match(name) and len(name) <= IFACE_MAX:
+        path = conf_path(name, RUN_DIR)
+        if not os.path.exists(path) and os.path.exists(conf_path(name)):
+            # Піднятий не WGDeck: DNS прибрати, лише якщо resolvconf немає.
+            path = runtime_conf(name, has_resolvconf())
+        if os.path.exists(path):
+            out = run("wg-quick", "down", path)
+            os.unlink(path)
+            return out
+    # Тунель без конфігу (лишився від іншої програми): прибираємо те саме, що й wg-quick.
+    log = [_("[#] {}: конфігу немає, прибираю вручну").format(name)]
+    run("ip", "link", "delete", "dev", name)
+    mark = iface["fwmark"]
+    if mark not in ("off", "0", "0x0"):
+        table = str(int(mark, 0))
+        for fam in ("-4", "-6"):
+            run("ip", fam, "rule", "delete", "table", table, check=False)
+            run("ip", fam, "rule", "delete", "table", "main", "suppress_prefixlength", "0", check=False)
+    for fam in ("ip", "ip6"):
+        run("nft", "delete", "table", fam, f"wg-quick-{name}", check=False)
+    return "\n".join(log)
+
+
+# ---------- команди ----------
+
+def cmd_list(_):
+    out = []
+    for name in conf_names():
+        text = read_conf(name)
+        title = name
+        if text.startswith(TITLE_TAG):
+            title = text.split("\n", 1)[0][len(TITLE_TAG):].strip() or name
+        m = re.search(r"^\s*Endpoint\s*=\s*([^\s#]+)", text, re.M | re.I)
+        out.append({"name": name, "title": title, "endpoint": m[1] if m else ""})
+    return {"profiles": out}
+
+
+def cmd_status(_):
+    return {"ifaces": [{k: v for k, v in i.items() if k != "fwmark"} for i in dump()]}
+
+
+def cmd_down(_):
+    return {"log": "\n".join(down(i).strip() for i in dump())}
+
+
+def cmd_up(req):
+    name = req.get("name")
+    path = conf_path(name)
+    if not os.path.exists(path):
+        raise Fail(_("Профілю {} немає").format(name))
+    if len(name) > IFACE_MAX:
+        raise Fail(_("Назва {} довша за {} символів, ядро її не прийме. Перетягни цей .conf у вікно "
+                     "ще раз: назва скоротиться сама.").format(name, IFACE_MAX))
+    log = [down(i).strip() for i in dump()]
+    try:
+        path = runtime_conf(name, load_settings()["use_dns"])
+        log.append(run("wg-quick", "up", path).strip())
+    except Fail as e:
+        if os.path.exists(conf_path(name, RUN_DIR)) and name not in [i["name"] for i in dump()]:
+            os.unlink(conf_path(name, RUN_DIR))
+        raise Fail("\n".join([*log, str(e)]).strip())
+    return {"log": "\n".join(x for x in log if x)}
+
+
+def cmd_import(req):
+    existing = {}
+    for n in conf_names():
+        try:
+            existing[n] = normalize(read_conf(n))[0]
+        except Fail:
+            existing[n] = None
+    added, failed = [], []
+    for item in req.get("files", [])[:2000]:
+        title = re.sub(r"[^\w .=+()-]+", " ", str(item.get("title", "")))[:80].strip() or "wg"
+        try:
+            text, dropped = normalize(str(item.get("text", "")))
+            same = next((n for n, t in existing.items() if t == text and len(n) <= IFACE_MAX), None)
+            if same:
+                failed.append({"title": title, "error": _("вже є ({})").format(same), "duplicate": True})
+                continue
+            base = name = short_name(title)
+            i = 1
+            while name in existing:
+                i += 1
+                name = f"{base[:IFACE_MAX - len(str(i)) - 1]}_{i}"
+            write_conf(conf_path(name), f"{TITLE_TAG}{title}\n{text}")
+            existing[name] = text
+            added.append({"name": name, "title": title, "dropped": dropped})
+        except Fail as e:
+            failed.append({"title": title, "error": str(e)})
+    return {"added": added, "failed": failed, "log": refresh_killswitch() if added else ""}
+
+
+def cmd_remove(req):
+    names = req.get("names", [])
+    for n in names:
+        conf_path(n)
+    log = [down(i).strip() for i in dump() if i["name"] in names]
+    cmd_purge(None)
+    os.makedirs(TRASH, 0o700, exist_ok=True)
+    for n in names:
+        os.replace(conf_path(n), conf_path(n, TRASH))
+    log.append(refresh_killswitch())
+    return {"removed": names, "log": "\n".join(x for x in log if x)}
+
+
+def cmd_restore(_):
+    names = []
+    for f in sorted(os.listdir(TRASH)) if os.path.isdir(TRASH) else []:
+        if not os.path.exists(os.path.join(CONF_DIR, f)):
+            os.replace(os.path.join(TRASH, f), os.path.join(CONF_DIR, f))
+            names.append(f[:-5])
+    return {"restored": names, "log": refresh_killswitch() if names else ""}
+
+
+def cmd_purge(_):
+    if os.path.isdir(TRASH):
+        for f in os.listdir(TRASH):
+            os.unlink(os.path.join(TRASH, f))
+        os.rmdir(TRASH)
+    return {}
+
+
+def cmd_settings(_):
+    return {"settings": {**load_settings(), "require_password": os.path.exists(POLKIT_RULE),
+                         "resolvconf": has_resolvconf()}}
+
+
+def cmd_set(req):
+    key, value = req.get("key"), bool(req.get("value"))
+    log = ""
+    if key == "require_password":
+        if value:
+            os.makedirs(os.path.dirname(POLKIT_RULE), exist_ok=True)
+            with open(POLKIT_RULE + ".tmp", "w") as f:
+                f.write(POLKIT_JS)
+            os.chmod(POLKIT_RULE + ".tmp", 0o644)
+            os.replace(POLKIT_RULE + ".tmp", POLKIT_RULE)
+        elif os.path.exists(POLKIT_RULE):
+            os.unlink(POLKIT_RULE)
+    elif key in DEFAULTS:
+        st = load_settings()
+        old = dict(st)
+        st[key] = value
+        if key in ("killswitch", "allow_lan") and st["killswitch"]:
+            try:
+                log = killswitch_apply(st)
+            except Fail:
+                killswitch_apply(old)
+                raise
+        elif key == "killswitch":
+            killswitch_apply(st)
+        save_settings(st)
+    else:
+        raise Fail(_("Невідоме налаштування: {}").format(key))
+    return {"log": log, **cmd_settings(None)}
+
+
+COMMANDS = {"settings": cmd_settings, "set": cmd_set,"list": cmd_list, "status": cmd_status, "up": cmd_up, "down": cmd_down,
+            "import": cmd_import, "remove": cmd_remove, "restore": cmd_restore, "purge": cmd_purge}
+
+
+def main():
+    global LANG
+    if len(sys.argv) == 3 and sys.argv[1] == "--lang" and sys.argv[2] in ("uk", "en"):
+        LANG = sys.argv[2]
+    os.umask(0o077)
+    os.makedirs(CONF_DIR, 0o700, exist_ok=True)
+    os.chmod(CONF_DIR, 0o700)
+    cmd_purge(None)
+    try:
+        refresh_killswitch()
+    except Fail as e:
+        print(json.dumps({"id": None, "ok": False, "error": f"Kill switch: {e}"}), flush=True)
+    try:
+        for line in sys.stdin:
+            rid = None
+            try:
+                req = json.loads(line)
+                rid = req.get("id")
+                res = {"ok": True, **COMMANDS[req["cmd"]](req)}
+            except Fail as e:
+                res = {"ok": False, "error": str(e)}
+            except Exception as e:  # допоміжний процес має пережити будь-який запит
+                res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            print(json.dumps({"id": rid, **res}, ensure_ascii=True), flush=True)
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        cmd_purge(None)
+
+
+if __name__ == "__main__":
+    main()

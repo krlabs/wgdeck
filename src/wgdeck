@@ -1,0 +1,1183 @@
+#!/usr/bin/python3
+"""WGDeck: легке вікно для wg-quick. Працює без root, усе привілейоване робить wgdeck-helper."""
+import json
+import os
+import re
+import shlex
+import sys
+import threading
+import time
+import urllib.request
+import warnings
+import zipfile
+
+UI_CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                         "wgdeck", "settings.json")
+UI_DEFAULTS = {"tray": False, "lang": "auto", "reconnect": False, "last": None}
+AUTOSTART = os.path.join(os.path.dirname(os.path.dirname(UI_CONFIG)), "autostart", "wgdeck.desktop")
+AUTOSTART_ENTRY = """[Desktop Entry]
+Type=Application
+Name=WGDeck
+Exec=wgdeck --hidden
+Icon=wgdeck
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+"""
+LANGUAGES = (("uk", "Українська"), ("en", "English"))
+
+
+def load_ui():
+    ui = dict(UI_DEFAULTS)
+    try:
+        with open(UI_CONFIG) as f:
+            ui.update({k: v for k, v in json.load(f).items() if k in UI_DEFAULTS})
+    except (OSError, ValueError, AttributeError):
+        pass
+    ui["autostart"] = os.path.exists(AUTOSTART)
+    return ui
+
+
+def system_lang():
+    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(var)
+        if value:
+            return "uk" if value.split(":")[0].lower().startswith("uk") else "en"
+    return "en"
+
+
+def harden():
+    """Забороняє іншим процесам цього ж користувача відкривати /proc/<pid>/fd вікна,
+    тобто писати команди в канал до root-частини в обхід пароля polkit."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE = 0
+    except (OSError, AttributeError):
+        pass
+
+
+harden()
+LANG = load_ui()["lang"]
+LANG = LANG if LANG in ("uk", "en") else system_lang()
+if os.environ.get("LANG", "C").split(".")[0] not in ("C", "POSIX", ""):
+    os.environ["LANGUAGE"] = "uk" if LANG == "uk" else "en"   # підписи самого GTK
+EN = {
+    'Автоматичне підключення до останнього сервера': 'Connecting to the last server automatically',
+    'WGDeck запускатиметься разом із системою': 'WGDeck will start with the system',
+    'WGDeck більше не запускатиметься з системою': 'WGDeck will no longer start with the system',
+    'Під час запуску WGDeck підключатиметься до останнього сервера': 'WGDeck will connect to the last server on launch',
+    'Автоматичне підключення вимкнено': 'Automatic connection is off',
+    'Запускати з системою': 'Start with the system',
+    'WGDeck стартує під час входу в систему, згорнутий у трей (якщо трей увімкнено).': 'WGDeck starts when you log in, hidden in the tray (if the tray is on).',
+    'Підключатися до останнього сервера': 'Connect to the last server',
+    'Під час запуску WGDeck сам підключається до сервера, який використовувався останнім.': 'On launch WGDeck connects to the server you used last.',
+    '{} с тому': '{} s ago',
+    '{} хв {} с тому': '{} min {} s ago',
+    '{} год тому': '{} h ago',
+    'Б': 'B',
+    'КіБ': 'KiB',
+    'МіБ': 'MiB',
+    'ГіБ': 'GiB',
+    '/с': '/s',
+    'Показати WGDeck': 'Show WGDeck',
+    'VPN вимкнено': 'VPN is off',
+    'Вимкнути VPN': 'Turn off VPN',
+    'Вийти': 'Quit',
+    'без адреси сервера': 'no server address',
+    'Видалити (Delete)': 'Delete (Del)',
+    'Видалити {}': 'Delete {}',
+    'Вимкнути': 'Disconnect',
+    'Увімкнути': 'Connect',
+    'Запуск…': 'Starting…',
+    'Спробувати ще': 'Try again',
+    'Без VPN інтернет блокується, зокрема після перезавантаження': 'Without VPN the internet is blocked, including after a reboot',
+    'Пошук сервера': 'Search servers',
+    'Додати .conf або .zip (Ctrl+O)': 'Add .conf or .zip (Ctrl+O)',
+    'Додати конфіги': 'Add configs',
+    'Мова': 'Language',
+    'Налаштування': 'Settings',
+    'Про WGDeck': 'About WGDeck',
+    'Меню': 'Menu',
+    'Перетягни сюди .conf, теку або .zip': 'Drop a .conf, folder or .zip here',
+    'Журнал': 'Log',
+    'Копіювати': 'Copy',
+    'Очистити': 'Clear',
+    'Повернути': 'Undo',
+    'Пароль не введено': 'Password was not entered',
+    'Потрібен пароль': 'Password required',
+    'Без нього WGDeck не може керувати WireGuard': 'WGDeck cannot manage WireGuard without it',
+    'Root-частина не запустилася або зупинилася.': 'The root helper did not start or has stopped.',
+    'Немає доступу до WireGuard': 'No access to WireGuard',
+    'Причина в журналі': 'See the log for details',
+    'Немає доступу': 'No access',
+    'Пошук серед {}': 'Search {} servers',
+    'Підключаюся: {}': 'Connecting: {}',
+    'Підключення до {}': 'Connecting to {}',
+    'Вимкнення': 'Disconnecting',
+    'Тунелів: {}': 'Tunnels: {}',
+    "Інтернет заблоковано kill switch'ем": 'Internet is blocked by the kill switch',
+    'Трафік іде напряму, без VPN': 'Traffic goes directly, without VPN',
+    'Піднято тунелів: {}': 'Tunnels up: {}',
+    'Вони заважають один одному. Натисни «Вимкнути».': 'They interfere with each other. Press "Disconnect".',
+    'усього ↓ {}  ↑ {}': 'total ↓ {}  ↑ {}',
+    'Сервер не відповідає': 'Server is not responding',
+    'Чекаю на відповідь сервера…': 'Waiting for the server…',
+    'Сервер {}, handshake {}': 'Server {}, handshake {}',
+    'Визначаю IP…': 'Checking IP…',
+    'Handshake є, сервер {}': 'Handshake OK, server {}',
+    'Сервер не відповідає: handshake немає понад 10 с': 'Server is not responding: no handshake for over 10 s',
+    "Handshake застарів ({}): зв'язок міг обірватися": 'Handshake is stale ({}): the connection may be down',
+    'IP визначити не вдалося': 'Could not check IP',
+    'Зовнішній IP: {}': 'Public IP: {}',
+    'Не вдалося визначити IP (немає інтернету або DNS?)': 'Could not check IP (no internet or DNS?)',
+    'Не вдалося зберегти налаштування: {}': 'Could not save settings: {}',
+    'Вікно згортатиметься в трей': 'The window will hide to the tray',
+    'Вікно закриватиметься повністю': 'The window will close completely',
+    'без VPN інтернету немає': 'no internet without VPN',
+    'Закрити': 'Close',
+    'Вікно': 'Window',
+    "Значок може не з'явитися в GNOME і KDE без пакета libayatana-appindicator.": 'The icon may not appear in GNOME or KDE without the libayatana-appindicator package.',
+    'Згортати в трей': 'Hide to tray',
+    "Хрестик ховає вікно, а WGDeck лишається в треї (≈90 МБ пам'яті).": 'The close button hides the window and WGDeck stays in the tray (≈90 MB of memory).',
+    'Захист': 'Protection',
+    'Без VPN інтернет заблоковано, зокрема одразу після перезавантаження, поки ти не підключишся.': 'Without VPN the internet is blocked, including right after a reboot until you connect.',
+    'Пропускати локальну мережу': 'Allow local network',
+    'Принтери, роутер і NAS доступні й з увімкненим kill switch.': 'Printers, the router and NAS stay reachable with the kill switch on.',
+    'Пароль під час відкриття': 'Password on launch',
+    'Системний пароль, як для sudo. Діє з наступного запуску.': 'Your system password, as for sudo. Applies from the next launch.',
+    'Використовувати DNS із конфігів VPN': 'Use DNS from VPN configs',
+    'Вимкни, якщо DNS обробляє dnscrypt-proxy чи інший локальний резолвер. Діє з наступного підключення.': 'Turn off if dnscrypt-proxy or another local resolver handles DNS. Applies from the next connection.',
+    'resolvconf не знайдено: встанови openresolv або systemd-resolvconf, інакше профілі з DNS не підключаться.': 'resolvconf not found: install openresolv or systemd-resolvconf, or profiles with DNS will not connect.',
+    'Перезапустити WGDeck, щоб змінити мову?': 'Restart WGDeck to change the language?',
+    'Тунель залишиться ввімкненим.': 'The tunnel will stay connected.',
+    'Пізніше': 'Later',
+    'Перезапустити': 'Restart',
+    'Легке вікно для керування тунелями WireGuard.': 'A lightweight window for managing WireGuard tunnels.',
+    'Розробник: {}': 'Developer: {}',
+    'Додати': 'Add',
+    'Скасувати': 'Cancel',
+    'Пропущено {}: потрібен .conf, тека або .zip': 'Skipped {}: a .conf, folder or .zip is needed',
+    'Конфігів .conf не знайдено': 'No .conf files found',
+    'Не додано {}: {}': 'Not added {}: {}',
+    '…і ще {}': '…and {} more',
+    'Додано: {}': 'Added: {}',
+    'Прибрано з конфігів: {}': 'Removed from configs: {}',
+    'Видалено {}': 'Deleted {}',
+    'Видалено профілів: {}': 'Profiles deleted: {}',
+    'Повернуто: {}': 'Restored: {}',
+    'Kill switch увімкнено: без VPN інтернет заблоковано, зокрема після перезавантаження': 'Kill switch is on: without VPN the internet is blocked, including after a reboot',
+    'Kill switch вимкнено': 'Kill switch is off',
+    'Kill switch пропускає локальну мережу': 'The kill switch allows the local network',
+    'Kill switch блокує й локальну мережу': 'The kill switch also blocks the local network',
+    'DNS братиметься з конфігів VPN (з наступного підключення)': 'DNS will come from VPN configs (from the next connection)',
+    'DNS із конфігів VPN не використовується (з наступного підключення)': 'DNS from VPN configs is not used (from the next connection)',
+    'Пароль запитуватиметься з наступного запуску': 'A password will be asked from the next launch',
+    'Пароль більше не запитуватиметься (з наступного запуску)': 'No password will be asked (from the next launch)',
+}
+EN_RESTART = {"uk": "Мова зміниться на українську.", "en": "The language will change to English."}
+
+
+def _(text):
+    return EN.get(text, text) if LANG == "en" else text
+
+
+import gi  # noqa: E402
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator  # noqa: E402
+except (ValueError, ImportError):
+    AppIndicator = None
+warnings.filterwarnings("ignore", category=DeprecationWarning)  # Gtk.StatusIcon
+
+VERSION = "0.5.0"
+DEVELOPER = "KR. LABORATORIES"
+EMAIL = "info@kr-labs.com.ua"
+SITE = "https://kr-labs.com.ua"
+
+HELPER = shlex.split(os.environ.get("WGDECK_HELPER", "pkexec /usr/lib/wgdeck/wgdeck-helper")) + ["--lang", LANG]
+LOG_FILE = os.path.join(GLib.get_user_state_dir() if hasattr(GLib, "get_user_state_dir")
+                        else os.path.expanduser("~/.local/state"), "wgdeck", "wgdeck.log")
+IP_URL = "https://ipinfo.io/json"
+STALE = 180      # с: WireGuard оновлює handshake щодві хвилини, поки є трафік
+UNDO_SECONDS = 8
+MAX_CONF = 64 * 1024
+
+CSS = b"""
+.card { padding: 14px 16px; border-bottom: 1px solid alpha(currentColor, .15); }
+.state { font-size: 17px; font-weight: bold; }
+.dot { min-width: 10px; min-height: 10px; border-radius: 5px; background: alpha(currentColor, .3); }
+.dot.ok { background: #2fa866; } .dot.wait { background: #d9962b; } .dot.bad { background: #d64545; }
+.dim { opacity: .65; }
+.num { font-feature-settings: "tnum"; }
+.cc { font-family: monospace; font-size: 11px; font-weight: bold; padding: 2px 5px; border-radius: 4px;
+      background: alpha(currentColor, .1); }
+.active-row { font-weight: bold; }
+.undo { padding: 6px 12px; background: alpha(currentColor, .08); }
+.log text, .log { font-family: monospace; font-size: 11px; }
+.drop { border: 2px dashed #2fa866; }
+.section { font-weight: bold; margin-top: 6px; }
+"""
+
+
+def human(n):
+    units = [_(u) for u in ("Б", "КіБ", "МіБ", "ГіБ")]
+    for unit in units:
+        if n < 1024 or unit == units[-1]:
+            return f"{n:.0f} {unit}" if unit == units[0] else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def ago(sec):
+    if sec < 60:
+        return _("{} с тому").format(sec)
+    if sec < 3600:
+        return _("{} хв {} с тому").format(sec // 60, sec % 60)
+    return _("{} год тому").format(sec // 3600)
+
+
+class Helper:
+    """Один root-процес на весь час роботи вікна, обмін рядками JSON."""
+
+    def __init__(self, on_exit, on_notice):
+        self.on_exit, self.on_notice, self.pending, self.next_id = on_exit, on_notice, {}, 0
+        self.proc = Gio.Subprocess.new(
+            HELPER, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE
+            | Gio.SubprocessFlags.STDERR_PIPE)
+        self.stdin = self.proc.get_stdin_pipe()
+        self.reader = Gio.DataInputStream.new(self.proc.get_stdout_pipe())
+        self._read()
+
+    def _read(self):
+        self.reader.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line)
+
+    def _line(self, reader, res):
+        try:
+            line = reader.read_line_finish_utf8(res)[0]
+        except GLib.Error:
+            line = None
+        if line is None:
+            self.pending.clear()
+            err = self.proc.get_stderr_pipe()
+            err.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, self._stderr)
+            return
+        msg = json.loads(line)
+        if msg.get("id") is None:
+            self.on_notice(msg)
+        else:
+            cb = self.pending.pop(msg.get("id"), None)
+            if cb:
+                cb(msg)
+        self._read()
+
+    def _stderr(self, stream, res):
+        try:
+            text = stream.read_bytes_finish(res).get_data().decode(errors="replace").strip()
+        except GLib.Error:
+            text = ""
+        self.on_exit(text)
+
+    def call(self, cmd, cb=None, **kw):
+        self.next_id += 1
+        self.pending[self.next_id] = cb
+        data = json.dumps({"id": self.next_id, "cmd": cmd, **kw}) + "\n"
+        try:
+            self.stdin.write_all(data.encode(), None)
+            self.stdin.flush(None)
+        except GLib.Error:
+            self.pending.pop(self.next_id, None)
+
+
+def first_icon(*names):
+    theme = Gtk.IconTheme.get_default()
+    return next((n for n in names if theme.has_icon(n)), names[-1])
+
+
+class Tray:
+    """Значок у треї: AppIndicator (KDE, GNOME з розширенням) або Gtk.StatusIcon (XFCE та інші)."""
+
+    def __init__(self, win):
+        self.win, self.ind, self.icon = win, None, None
+        self.on_icon = first_icon("network-vpn", "network-vpn-symbolic")
+        self.off_icon = first_icon("network-vpn-disconnected-symbolic", "network-vpn-disabled-symbolic",
+                                   "network-offline-symbolic", "network-offline")
+        self.menu = Gtk.Menu()
+        show = self._item(_("Показати WGDeck"), lambda *a: win.show_window())
+        self.status = self._item(_("VPN вимкнено"), None)
+        self.status.set_sensitive(False)
+        self.off = self._item(_("Вимкнути VPN"), lambda *a: win.disconnect_all())
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self._item(_("Вийти"), lambda *a: win.get_application().quit())
+        self.menu.insert(Gtk.SeparatorMenuItem(), 1)
+        self.menu.show_all()
+        if AppIndicator:
+            self.ind = AppIndicator.Indicator.new("wgdeck", self.off_icon,
+                                                  AppIndicator.IndicatorCategory.COMMUNICATIONS)
+            self.ind.set_title("WGDeck")
+            self.ind.set_menu(self.menu)
+            self.ind.set_secondary_activate_target(show)
+            self.ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        else:
+            self.icon = Gtk.StatusIcon.new_from_icon_name(self.off_icon)
+            self.icon.set_title("WGDeck")
+            self.icon.connect("activate", lambda *a: win.toggle_window())
+            self.icon.connect("popup-menu", lambda i, b, t: self.menu.popup(
+                None, None, Gtk.StatusIcon.position_menu, i, b, t))
+        self.update(False, _("VPN вимкнено"))
+
+    def _item(self, label, cb):
+        item = Gtk.MenuItem(label=label)
+        if cb:
+            item.connect("activate", cb)
+        self.menu.append(item)
+        return item
+
+    def usable(self):
+        return self.ind is not None or self.icon.is_embedded()
+
+    def update(self, connected, text):
+        icon = self.on_icon if connected else self.off_icon
+        self.status.set_label(text)
+        self.off.set_sensitive(connected)
+        if self.ind:
+            self.ind.set_icon_full(icon, text)
+        else:
+            self.icon.set_from_icon_name(icon)
+            self.icon.set_tooltip_text(f"WGDeck: {text}")
+
+    def destroy(self):
+        if self.ind:
+            self.ind.set_status(AppIndicator.IndicatorStatus.PASSIVE)
+        else:
+            self.icon.set_visible(False)
+
+
+class Row(Gtk.ListBoxRow):
+    def __init__(self, win, p):
+        super().__init__()
+        self.name, self.title = p["name"], p["title"]
+        self.search = f"{self.title} {self.name} {p['endpoint']}".lower()
+        # 2 перед 10, а не після
+        self.order = [(1, int(x), "") if x.isdigit() else (0, 0, x)
+                      for x in re.split(r"([0-9]+)", self.title.lower())]
+        box = Gtk.Box(spacing=10, margin_start=12, margin_end=6, margin_top=3, margin_bottom=3)
+        m = re.match(r"^([A-Z]{2})[-_](.+)$", self.title)
+        cc = Gtk.Label(label=m[1] if m else "··", valign=Gtk.Align.CENTER)
+        cc.get_style_context().add_class("cc")
+        box.pack_start(cc, False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        self.label = Gtk.Label(label=(m[2] if m else self.title).replace("_", " "), xalign=0,
+                               ellipsize=Pango.EllipsizeMode.END)
+        sub = Gtk.Label(label=p["endpoint"] or _("без адреси сервера"), xalign=0,
+                        ellipsize=Pango.EllipsizeMode.END)
+        sub.get_style_context().add_class("dim")
+        sub.set_attributes(Pango.AttrList.from_string("0 -1 scale 0.85")
+                           if hasattr(Pango.AttrList, "from_string") else None)
+        text.add(self.label)
+        text.add(sub)
+        box.pack_start(text, True, True, 0)
+        self.go = Gtk.Button(relief=Gtk.ReliefStyle.NONE, valign=Gtk.Align.CENTER)
+        self.go.connect("clicked", lambda *_: win.toggle(self.name))
+        box.pack_start(self.go, False, False, 0)
+        rm = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        rm.set_relief(Gtk.ReliefStyle.NONE)
+        rm.set_valign(Gtk.Align.CENTER)
+        rm.set_tooltip_text(_("Видалити (Delete)"))
+        rm.get_accessible().set_name(_("Видалити {}").format(self.title))
+        rm.connect("clicked", lambda *_: win.remove_profiles([self.name]))
+        box.pack_start(rm, False, False, 0)
+        self.add(box)
+        self.set_active(False)
+
+    def set_active(self, on):
+        self.go.set_label(_("Вимкнути") if on else _("Увімкнути"))
+        ctx = self.label.get_style_context()
+        (ctx.add_class if on else ctx.remove_class)("active-row")
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="WGDeck", default_width=460, default_height=680,
+                         icon_name=first_icon("wgdeck", "network-vpn"))
+        self.rows, self.active, self.busy = {}, [], False
+        self.status_pending = False
+        self.prev = None          # (час, rx, tx) для швидкості
+        self.ip_for = None        # для якого тунелю вже визначено IP
+        self.health = None
+        self.up_since = 0
+        self.undo_timer = 0
+        self.helper = None
+        self.settings = {}          # root-налаштування з wgdeck-helper
+        self.switches = []          # (Gtk.Switch, ключ, root?)
+        self.syncing = False
+        self.ui = load_ui()
+        self.tray = None
+        self._build()
+        self.set_tray(self.ui["tray"])
+        self._log_open()
+        self.start_helper()
+        GLib.timeout_add_seconds(2, self.poll)
+
+    # ---------- вікно ----------
+    def _build(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.get_style_context().add_class("card")
+        top = Gtk.Box(spacing=10, height_request=36)
+        self.dot = Gtk.Box(valign=Gtk.Align.CENTER)
+        self.dot.get_style_context().add_class("dot")
+        top.pack_start(self.dot, False, False, 0)
+        self.state = Gtk.Label(label=_("Запуск…"), xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.state.get_style_context().add_class("state")
+        top.pack_start(self.state, True, True, 0)
+        self.spinner = Gtk.Spinner()
+        top.pack_start(self.spinner, False, False, 0)
+        self.off = Gtk.Button(label=_("Вимкнути"), no_show_all=True)
+        self.off.connect("clicked", lambda *_: self.disconnect_all())
+        top.pack_start(self.off, False, False, 0)
+        self.retry = Gtk.Button(label=_("Спробувати ще"), no_show_all=True)
+        self.retry.connect("clicked", lambda *_: self.start_helper())
+        top.pack_start(self.retry, False, False, 0)
+        card.add(top)
+        self.ip = Gtk.Label(xalign=0, selectable=True, can_focus=False, ellipsize=Pango.EllipsizeMode.END)
+        self.stats = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        for w in (self.ip, self.stats):
+            w.get_style_context().add_class("num")
+            card.add(w)
+        self.stats.get_style_context().add_class("dim")
+        ks = Gtk.Box(spacing=8)
+        ks_label = Gtk.Label(label="Kill switch", xalign=0)
+        ks_label.set_tooltip_text(_("Без VPN інтернет блокується, зокрема після перезавантаження"))
+        ks.pack_start(ks_label, False, False, 0)
+        self.ks_note = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.ks_note.get_style_context().add_class("dim")
+        ks.pack_start(self.ks_note, True, True, 0)
+        ks.pack_end(self.make_switch("killswitch", True), False, False, 0)
+        card.add(ks)
+        root.pack_start(card, False, False, 0)
+
+        bar = Gtk.Box(spacing=6, margin=8)
+        self.search = Gtk.SearchEntry(placeholder_text=_("Пошук сервера"))
+        self.search.connect("search-changed", lambda *_: self.list.invalidate_filter())
+        self.search.connect("activate", self.on_search_enter)
+        self.search.connect("stop-search", lambda e: e.set_text(""))
+        bar.pack_start(self.search, True, True, 0)
+        add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.BUTTON)
+        add.set_tooltip_text(_("Додати .conf або .zip (Ctrl+O)"))
+        add.get_accessible().set_name(_("Додати конфіги"))
+        add.connect("clicked", lambda *_: self.choose_files())
+        bar.pack_start(add, False, False, 0)
+        menu = Gtk.Menu()
+        lang_item = Gtk.MenuItem(label=_("Мова") + (" (Language)" if LANG == "uk" else ""))
+        lang_menu, group = Gtk.Menu(), None
+        for code, name in LANGUAGES:
+            item = Gtk.RadioMenuItem.new_with_label_from_widget(group, name)
+            group = item
+            item.set_active(LANG == code)
+            item.connect("toggled", self.on_lang, code)
+            lang_menu.append(item)
+        lang_item.set_submenu(lang_menu)
+        for label, cb in ((_("Налаштування"), self.open_settings), (None, lang_item),
+                          (_("Про WGDeck"), self.open_about), (None, None),
+                          (_("Вийти"), lambda *a: self.get_application().quit())):
+            if isinstance(cb, Gtk.MenuItem):
+                menu.append(cb)
+                continue
+            item = Gtk.MenuItem(label=label) if label else Gtk.SeparatorMenuItem()
+            if cb:
+                item.connect("activate", cb)
+            menu.append(item)
+        menu.show_all()
+        more = Gtk.MenuButton(popup=menu, image=Gtk.Image.new_from_icon_name("open-menu-symbolic",
+                                                                             Gtk.IconSize.BUTTON))
+        more.set_tooltip_text(_("Меню"))
+        more.get_accessible().set_name(_("Меню"))
+        bar.pack_start(more, False, False, 0)
+        root.pack_start(bar, False, False, 0)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        root.pack_start(paned, True, True, 0)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE, activate_on_single_click=False)
+        self.list.set_filter_func(lambda r: all(w in r.search for w in self.search.get_text().lower().split()))
+        self.list.set_sort_func(lambda a, b: (a.order > b.order) - (a.order < b.order))
+        self.list.connect("row-activated", lambda _, r: self.toggle(r.name))
+        self.hint = Gtk.Label(label=_("Перетягни сюди .conf, теку або .zip"), margin=30, wrap=True)
+        self.hint.get_style_context().add_class("dim")
+        self.hint.show()
+        self.list.set_placeholder(self.hint)
+        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroll.add(self.list)
+        paned.pack1(self.scroll, True, False)
+
+        logbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        head = Gtk.Box(spacing=6, margin_start=12, margin_end=8, margin_top=4, margin_bottom=4)
+        head.pack_start(Gtk.Label(label=_("Журнал"), xalign=0), True, True, 0)
+        copy = Gtk.Button(label=_("Копіювати"), relief=Gtk.ReliefStyle.NONE)
+        copy.connect("clicked", self.copy_log)
+        clear = Gtk.Button(label=_("Очистити"), relief=Gtk.ReliefStyle.NONE)
+        clear.connect("clicked", lambda *_: self.buf.set_text(""))
+        head.pack_start(copy, False, False, 0)
+        head.pack_start(clear, False, False, 0)
+        logbox.pack_start(head, False, False, 0)
+        self.view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                 left_margin=12, right_margin=12, bottom_margin=6)
+        self.view.get_style_context().add_class("log")
+        self.view.drag_dest_unset()
+        self.buf = self.view.get_buffer()
+        self.err_tag = self.buf.create_tag("err", foreground="#d64545")
+        sw = Gtk.ScrolledWindow()
+        sw.add(self.view)
+        logbox.pack_start(sw, True, True, 0)
+        logbox.set_size_request(-1, 90)
+        paned.pack2(logbox, False, False)
+        paned.set_position(370)
+
+        self.undo = Gtk.Revealer()
+        ubox = Gtk.Box(spacing=8)
+        ubox.get_style_context().add_class("undo")
+        self.undo_label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        ubox.pack_start(self.undo_label, True, True, 0)
+        ub = Gtk.Button(label=_("Повернути"))
+        ub.connect("clicked", lambda *_: self.undo_remove())
+        ubox.pack_start(ub, False, False, 0)
+        self.undo.add(ubox)
+        root.pack_start(self.undo, False, False, 0)
+
+        self.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
+        self.drag_dest_add_uri_targets()
+        self.connect("drag-data-received", self.on_drop)
+        self.connect("drag-motion", lambda *_: self.scroll.get_style_context().add_class("drop"))
+        self.connect("drag-leave", lambda *_: self.scroll.get_style_context().remove_class("drop"))
+        self.connect("key-press-event", self.on_key)
+        self.connect("delete-event", self.on_close)
+        root.show_all()
+        self.list.grab_focus()
+        self.reconnect_until = time.time() + 30 if self.ui.get("reconnect") and self.ui.get("last") else 0
+
+    def on_key(self, _, ev):
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        if ev.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete) and not self.search.has_focus():
+            names = [r.name for r in self.list.get_selected_rows() if r.get_child_visible()]
+            if names:
+                self.remove_profiles(names)
+                return True
+        elif ctrl and ev.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.search.grab_focus()
+            return True
+        elif ctrl and ev.keyval in (Gdk.KEY_o, Gdk.KEY_O):
+            self.choose_files()
+            return True
+        elif ctrl and ev.keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+            self.get_application().quit()
+            return True
+        elif ctrl and ev.keyval == Gdk.KEY_comma:
+            self.open_settings()
+            return True
+        elif ctrl and ev.keyval in (Gdk.KEY_z, Gdk.KEY_Z) and self.undo.get_reveal_child():
+            self.undo_remove()
+            return True
+        return False
+
+    def on_search_enter(self, _entry):
+        seen = [r for r in self.list.get_children() if r.get_child_visible()]
+        if len(seen) == 1 and seen[0].name not in self.active:
+            self.toggle(seen[0].name)
+        elif seen:
+            self.list.select_row(seen[0])
+            seen[0].grab_focus()
+
+    # ---------- журнал ----------
+    def _log_open(self):
+        self.logf = None
+        try:
+            os.makedirs(os.path.dirname(LOG_FILE), 0o700, exist_ok=True)
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 1_000_000:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            self.logf = open(LOG_FILE, "a", encoding="utf-8")
+        except OSError:
+            pass
+
+    def log(self, text, err=False):
+        for line in filter(None, (text or "").splitlines()):
+            out = f"{time.strftime('%H:%M:%S')}  {line}\n"
+            end = self.buf.get_end_iter()
+            self.buf.insert_with_tags(end, out, *([self.err_tag] if err else []))
+            if self.logf:
+                self.logf.write(time.strftime("%Y-%m-%d ") + out)
+                self.logf.flush()
+        extra = self.buf.get_line_count() - 2000
+        if extra > 0:
+            self.buf.delete(self.buf.get_start_iter(), self.buf.get_iter_at_line(extra))
+        GLib.idle_add(lambda: self.view.scroll_to_iter(self.buf.get_end_iter(), 0, False, 0, 0) and False)
+
+    def copy_log(self, _button):
+        s, e = self.buf.get_bounds()
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(self.buf.get_text(s, e, False), -1)
+
+    # ---------- зв'язок із root-частиною ----------
+    def start_helper(self):
+        self.retry.hide()
+        self.set_state(_("Запуск…"), "wait")
+        self.ip.set_text("")
+        try:
+            self.helper = Helper(self.helper_gone, lambda m: self.log(m.get("error"), not m["ok"]))
+        except GLib.Error as e:
+            self.helper_gone(e.message)
+            return
+        self.call("settings", self.on_settings)
+        self.reload()
+        self.poll()
+
+    def helper_gone(self, err):
+        self.helper = None
+        self.set_busy(False)
+        self.status_pending = False
+        if re.search(r"dismissed|not authorized|authentication", err, re.I):
+            self.log(_("Пароль не введено"), True)
+            self.set_state(_("Потрібен пароль"), "bad")
+            self.ip.set_text(_("Без нього WGDeck не може керувати WireGuard"))
+        else:
+            self.log(_("Root-частина не запустилася або зупинилася.") + " " + err, True)
+            self.set_state(_("Немає доступу до WireGuard"), "bad")
+            self.ip.set_text(_("Причина в журналі"))
+        self.stats.set_text("")
+        self.off.hide()
+        self.retry.show()
+        self.sync_switches()
+        if self.tray:
+            self.tray.update(False, _("Немає доступу"))
+
+    def call(self, cmd, cb=None, **kw):
+        if self.helper:
+            self.helper.call(cmd, cb, **kw)
+
+    def reload(self):
+        def done(m):
+            if not m["ok"]:
+                return self.log(m["error"], True)
+            selected = {r.name for r in self.list.get_selected_rows()}
+            for r in self.list.get_children():
+                self.list.remove(r)
+            self.rows = {}
+            for p in m["profiles"]:
+                r = self.rows[p["name"]] = Row(self, p)
+                r.set_active(p["name"] in self.active)
+                self.list.add(r)
+                r.show_all()
+                if p["name"] in selected:
+                    self.list.select_row(r)
+            n = len(self.rows)
+            self.search.set_placeholder_text(_("Пошук серед {}").format(n) if n else _("Пошук сервера"))
+        self.call("list", done)
+
+    # ---------- керування ----------
+    def set_busy(self, on):
+        self.busy = on
+        (self.spinner.start if on else self.spinner.stop)()
+        self.off.set_sensitive(not on)
+
+    def title_of(self, name):
+        return self.rows[name].title if name in self.rows else name
+
+    def toggle(self, name):
+        if self.busy or not self.helper:
+            return
+        if name in self.active:
+            self.disconnect_all()
+            return
+        self.set_busy(True)
+        self.set_state(_("Підключаюся: {}").format(self.title_of(name)), "wait")
+        self.log(_("Підключення до {}").format(self.title_of(name)))
+        self.ip_for = self.health = None
+        self.reconnect_until = 0
+
+        def done(m):
+            if m["ok"] and self.ui.get("last") != name:
+                self.ui["last"] = name
+                self.save_ui()
+            self.after_action(m)
+        self.call("up", done, name=name)
+
+    def disconnect_all(self):
+        if self.busy or not self.helper:
+            return
+        self.set_busy(True)
+        self.log(_("Вимкнення"))
+        self.call("down", self.after_action)
+
+    def after_action(self, m):
+        self.set_busy(False)
+        self.log(m.get("log") or m.get("error"), not m["ok"])
+        self.up_since, self.prev = time.time(), None
+        self.poll()
+
+    # ---------- стан ----------
+    def set_state(self, text, cls):
+        self.state.set_text(text)
+        self.state.set_tooltip_text(text)
+        ctx = self.dot.get_style_context()
+        for c in ("ok", "wait", "bad"):
+            ctx.remove_class(c)
+        if cls:
+            ctx.add_class(cls)
+
+    def poll(self):
+        if self.helper and not self.busy and not self.status_pending:
+            self.status_pending = True
+            self.call("status", self.on_status)
+        return True
+
+    def on_status(self, m):
+        self.status_pending = False
+        if self.busy:
+            return
+        if not m["ok"]:
+            return self.log(m["error"], True)
+        ifaces, now = m["ifaces"], time.time()
+        names = [i["name"] for i in ifaces]
+        if self.reconnect_until:
+            last = self.ui.get("last")
+            if ifaces or now > self.reconnect_until:
+                self.reconnect_until = 0
+            elif last in self.rows:
+                self.reconnect_until = 0
+                self.log(_("Автоматичне підключення до останнього сервера"))
+                GLib.idle_add(lambda: self.toggle(last) and False)
+        if names != self.active:
+            self.active, self.prev, self.ip_for, self.health = names, None, None, None
+            self.up_since = now
+            for n, r in self.rows.items():
+                r.set_active(n in names)
+        self.off.set_visible(bool(ifaces))
+        if self.tray:
+            title = self.title_of(names[0]) if len(names) == 1 else None
+            self.tray.update(bool(names), f"VPN: {title}" if title else
+                             (_("Тунелів: {}").format(len(names)) if names else _("VPN вимкнено")))
+        if not ifaces:
+            if self.settings.get("killswitch"):
+                self.set_state(_("VPN вимкнено"), "bad")
+                self.ip.set_text(_("Інтернет заблоковано kill switch'ем"))
+            else:
+                self.set_state(_("VPN вимкнено"), None)
+                self.ip.set_text(_("Трафік іде напряму, без VPN"))
+            self.stats.set_text("")
+            return
+        if len(ifaces) > 1:
+            self.set_state(_("Піднято тунелів: {}").format(len(ifaces)), "bad")
+            self.ip.set_text(_("Вони заважають один одному. Натисни «Вимкнути»."))
+            self.stats.set_text(", ".join(names))
+            return
+        i = ifaces[0]
+        title, age = self.title_of(i["name"]), int(now - i["handshake"])
+        speed = ""
+        if self.prev and now > self.prev[0]:
+            dt = now - self.prev[0]
+            per = _("/с")
+            speed = (f"↓ {human(max(0, i['rx'] - self.prev[1]) / dt)}{per}   "
+                     f"↑ {human(max(0, i['tx'] - self.prev[2]) / dt)}{per}   ")
+        self.prev = (now, i["rx"], i["tx"])
+        total = _("усього ↓ {}  ↑ {}").format(human(i['rx']), human(i['tx']))
+        if not i["handshake"]:
+            late = now - self.up_since > 10
+            health = "late" if late else "wait"
+            self.set_state(title, "bad" if late else "wait")
+            self.ip.set_text(_("Сервер не відповідає") if late else _("Чекаю на відповідь сервера…"))
+            self.stats.set_text(total)
+        else:
+            stale = age > STALE
+            health = "stale" if stale else "ok"
+            self.set_state(title, "wait" if stale else "ok")
+            self.stats.set_text(f"{speed}{total}")
+            self.stats.set_tooltip_text(_("Сервер {}, handshake {}").format(i['endpoint'], ago(age)))
+            if self.ip_for != i["name"]:
+                self.ip_for = i["name"]
+                self.ip.set_text(_("Визначаю IP…"))
+                threading.Thread(target=self.fetch_ip, args=(i["name"],), daemon=True).start()
+        if health != self.health:
+            msg = {"ok": _("Handshake є, сервер {}").format(i['endpoint']),
+                   "late": _("Сервер не відповідає: handshake немає понад 10 с"),
+                   "stale": _("Handshake застарів ({}): зв'язок міг обірватися").format(ago(age))}.get(health)
+            self.log(msg, health in ("late", "stale"))
+            self.health = health
+
+    def fetch_ip(self, name):
+        text = None
+        for _attempt in range(3):
+            try:
+                req = urllib.request.Request(IP_URL, headers={"User-Agent": "wgdeck"})
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    d = json.loads(r.read(20000))
+                text = "  ".join(str(x) for x in (d.get("ip"), d.get("city"), d.get("country")) if x)
+                break
+            except (OSError, ValueError):
+                time.sleep(1)
+
+        def show():
+            if self.active == [name]:
+                self.ip.set_text(text or _("IP визначити не вдалося"))
+                self.log(_("Зовнішній IP: {}").format(text) if text
+                         else _("Не вдалося визначити IP (немає інтернету або DNS?)"),
+                         not text)
+            return False
+        GLib.idle_add(show)
+
+    # ---------- трей і закриття ----------
+    def set_tray(self, on):
+        if on and not self.tray:
+            self.tray = Tray(self)
+            self.poll()
+        elif not on and self.tray:
+            self.tray.destroy()
+            self.tray = None
+
+    def on_close(self, *args):
+        if self.tray and self.tray.usable():
+            self.hide()
+            return True
+        return False
+
+    def show_window(self):
+        self.present()
+
+    def toggle_window(self):
+        if self.is_visible() and self.is_active():
+            self.hide()
+        else:
+            self.present()
+
+    # ---------- налаштування ----------
+    def make_switch(self, key, root):
+        sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        sw.connect("state-set", self.on_switch, key, root)
+        self.switches.append((sw, key, root))
+        if root:
+            sw.set_sensitive(False)
+        else:
+            self.syncing = True
+            sw.set_active(bool(self.ui.get(key)))
+            self.syncing = False
+        return sw
+
+    def on_switch(self, sw, value, key, root):
+        if self.syncing:
+            return False
+        if not root:
+            if key == "autostart":
+                try:
+                    if value:
+                        os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+                        with open(AUTOSTART, "w") as f:
+                            f.write(AUTOSTART_ENTRY)
+                    elif os.path.exists(AUTOSTART):
+                        os.unlink(AUTOSTART)
+                except OSError as e:
+                    self.log(_("Не вдалося зберегти налаштування: {}").format(e), True)
+                    GLib.idle_add(self.sync_switches)
+                    return True
+                self.ui[key] = value
+                self.log(_("WGDeck запускатиметься разом із системою") if value
+                         else _("WGDeck більше не запускатиметься з системою"))
+                return False
+            self.ui[key] = value
+            self.save_ui()
+            if key == "tray":
+                self.set_tray(value)
+                self.log(_("Вікно згортатиметься в трей") if value else _("Вікно закриватиметься повністю"))
+            elif key == "reconnect":
+                self.log(_("Під час запуску WGDeck підключатиметься до останнього сервера") if value
+                         else _("Автоматичне підключення вимкнено"))
+            return False
+        if not self.helper:
+            GLib.idle_add(self.sync_switches)
+            return True
+        sw.set_sensitive(False)
+
+        def done(m):
+            if m["ok"]:
+                self.on_settings(m)
+                self.log(self.describe(key, m["settings"].get(key)))
+                self.log(m.get("log"), True)
+            else:
+                self.log(m["error"], True)
+                self.sync_switches()
+            self.poll()
+        self.call("set", done, key=key, value=value)
+        return True
+
+    def save_ui(self):
+        try:
+            os.makedirs(os.path.dirname(UI_CONFIG), exist_ok=True)
+            with open(UI_CONFIG, "w") as f:
+                json.dump({k: v for k, v in self.ui.items() if k != "autostart"}, f)
+        except OSError as e:
+            self.log(_("Не вдалося зберегти налаштування: {}").format(e), True)
+
+    @staticmethod
+    def describe(key, on):
+        return _({
+            "killswitch": ("Kill switch увімкнено: без VPN інтернет заблоковано, зокрема після перезавантаження",
+                           "Kill switch вимкнено"),
+            "allow_lan": ("Kill switch пропускає локальну мережу", "Kill switch блокує й локальну мережу"),
+            "use_dns": ("DNS братиметься з конфігів VPN (з наступного підключення)",
+                        "DNS із конфігів VPN не використовується (з наступного підключення)"),
+            "require_password": ("Пароль запитуватиметься з наступного запуску",
+                                 "Пароль більше не запитуватиметься (з наступного запуску)"),
+        }[key][0 if on else 1])
+
+    def on_settings(self, m):
+        if m["ok"]:
+            self.settings = m["settings"]
+        self.sync_switches()
+        ks = self.settings.get("killswitch")
+        self.ks_note.set_text(_("без VPN інтернету немає") if ks else "")
+
+    def sync_switches(self):
+        self.syncing = True
+        for sw, key, root in self.switches:
+            val = bool(self.settings.get(key) if root else self.ui.get(key))
+            sw.set_active(val)
+            sw.set_state(val)
+            ok = not root or (self.helper is not None and key in self.settings)
+            if key == "allow_lan":
+                ok = ok and bool(self.settings.get("killswitch"))
+            sw.set_sensitive(ok)
+        self.syncing = False
+        if hasattr(self, "dns_warn"):
+            self.dns_warn.set_visible(bool(self.settings.get("use_dns")) and not self.settings.get("resolvconf", True))
+        return False
+
+    def open_settings(self, *args):
+        if getattr(self, "settings_dlg", None):
+            return self.settings_dlg.present()
+        dlg = self.settings_dlg = Gtk.Dialog(title=_("Налаштування"), transient_for=self, modal=False,
+                                             default_width=440)
+        dlg.add_button(_("Закрити"), Gtk.ResponseType.CLOSE)
+        dlg.connect("response", lambda d, _r: d.destroy())
+        added = []
+
+        def row(box, title, sub, key, root):
+            line = Gtk.Box(spacing=12, margin_top=4, margin_bottom=4)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.add(Gtk.Label(label=title, xalign=0, wrap=True))
+            note = Gtk.Label(label=sub, xalign=0, wrap=True, width_chars=44, max_width_chars=48)
+            note.get_style_context().add_class("dim")
+            text.add(note)
+            line.pack_start(text, True, True, 0)
+            sw = self.make_switch(key, root)
+            added.append(sw)
+            line.pack_end(sw, False, False, 0)
+            box.add(line)
+
+        def section(box, title):
+            lab = Gtk.Label(label=title, xalign=0)
+            lab.get_style_context().add_class("section")
+            box.add(lab)
+
+        box = dlg.get_content_area()
+        box.set_spacing(4)
+        for m in ("start", "end", "top", "bottom"):
+            getattr(box, f"set_margin_{m}")(16)
+        section(box, _("Вікно"))
+        no_tray = "" if AppIndicator else " " + _("Значок може не з'явитися в GNOME і KDE без пакета "
+                                                  "libayatana-appindicator.")
+        row(box, _("Згортати в трей"), _("Хрестик ховає вікно, а WGDeck лишається в треї (≈90 МБ пам'яті).")
+            + no_tray,
+            "tray", False)
+        row(box, _("Запускати з системою"), _("WGDeck стартує під час входу в систему, згорнутий у трей "
+            "(якщо трей увімкнено)."), "autostart", False)
+        row(box, _("Підключатися до останнього сервера"), _("Під час запуску WGDeck сам підключається до "
+            "сервера, який використовувався останнім."), "reconnect", False)
+        section(box, _("Захист"))
+        row(box, "Kill switch", _("Без VPN інтернет заблоковано, зокрема одразу після перезавантаження, "
+            "поки ти не підключишся."), "killswitch", True)
+        row(box, _("Пропускати локальну мережу"), _("Принтери, роутер і NAS доступні й з увімкненим kill switch."),
+            "allow_lan", True)
+        row(box, _("Пароль під час відкриття"), _("Системний пароль, як для sudo. Діє з наступного запуску."),
+            "require_password", True)
+        section(box, "DNS")
+        row(box, _("Використовувати DNS із конфігів VPN"), _("Вимкни, якщо DNS обробляє dnscrypt-proxy "
+            "чи інший локальний резолвер. Діє з наступного підключення."), "use_dns", True)
+        self.dns_warn = Gtk.Label(label=_("resolvconf не знайдено: встанови openresolv або systemd-resolvconf, "
+                                  "інакше профілі з DNS не підключаться."), xalign=0, wrap=True,
+                                  width_chars=48, max_width_chars=52, no_show_all=True)
+        self.dns_warn.get_style_context().add_class("dim")
+        box.add(self.dns_warn)
+
+        def gone(*args):
+            self.switches = [s for s in self.switches if s[0] not in added]
+            self.settings_dlg = None
+            del self.dns_warn
+        dlg.connect("destroy", gone)
+        dlg.show_all()
+        self.sync_switches()
+
+    def on_lang(self, item, code):
+        if not item.get_active() or LANG == code:
+            return
+        self.ui["lang"] = code
+        try:
+            os.makedirs(os.path.dirname(UI_CONFIG), exist_ok=True)
+            with open(UI_CONFIG, "w") as f:
+                json.dump({k: v for k, v in self.ui.items() if k != "autostart"}, f)
+        except OSError as e:
+            self.log(_("Не вдалося зберегти налаштування: {}").format(e), True)
+            return
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                text=_("Перезапустити WGDeck, щоб змінити мову?"))
+        dlg.format_secondary_text(_("Тунель залишиться ввімкненим.") + "\n" + EN_RESTART[code])
+        dlg.add_buttons(_("Пізніше"), Gtk.ResponseType.CANCEL, _("Перезапустити"), Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        answer = dlg.run()
+        dlg.destroy()
+        if answer == Gtk.ResponseType.OK:
+            self.get_application().restart = True
+            self.get_application().quit()
+
+    def open_about(self, *args):
+        dlg = Gtk.AboutDialog(
+            transient_for=self, modal=True, program_name="WGDeck", version=VERSION,
+            logo_icon_name=first_icon("wgdeck", "network-vpn"),
+            comments=_("Легке вікно для керування тунелями WireGuard.") + "\n\n"
+            + _("Розробник: {}").format(DEVELOPER) + f"\n{EMAIL}",
+            website=SITE, website_label=SITE.split("//")[1], copyright=f"© 2026 {DEVELOPER}",
+            license_type=Gtk.License.MIT_X11, authors=[f"{DEVELOPER} <{EMAIL}>"])
+        dlg.run()
+        dlg.destroy()
+
+    # ---------- додавання ----------
+    def on_drop(self, _w, _ctx, _x, _y, data, _info, _t):
+        paths = [Gio.File.new_for_uri(u).get_path() for u in data.get_uris()]
+        self.import_paths([p for p in paths if p])
+
+    def choose_files(self):
+        dlg = Gtk.FileChooserNative.new(_("Додати конфіги"), self, Gtk.FileChooserAction.OPEN,
+                                        _("Додати"), _("Скасувати"))
+        dlg.set_select_multiple(True)
+        f = Gtk.FileFilter()
+        f.set_name("WireGuard (.conf, .zip)")
+        f.add_pattern("*.conf")
+        f.add_pattern("*.zip")
+        dlg.add_filter(f)
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            self.import_paths(dlg.get_filenames())
+        dlg.destroy()
+
+    def import_paths(self, paths):
+        files = []
+
+        def take(name, raw):
+            files.append({"title": os.path.basename(name)[:-5], "text": raw.decode("utf-8", "replace")})
+
+        for p in paths:
+            try:
+                if os.path.isdir(p):
+                    for f in sorted(os.listdir(p)):
+                        if f.lower().endswith(".conf"):
+                            with open(os.path.join(p, f), "rb") as fh:
+                                take(f, fh.read(MAX_CONF + 1))
+                elif p.lower().endswith(".zip"):
+                    with zipfile.ZipFile(p) as z:
+                        for info in z.infolist()[:5000]:
+                            if info.filename.lower().endswith(".conf") and info.file_size <= MAX_CONF:
+                                take(info.filename, z.read(info))
+                elif p.lower().endswith(".conf"):
+                    with open(p, "rb") as fh:
+                        take(p, fh.read(MAX_CONF + 1))
+                else:
+                    self.log(_("Пропущено {}: потрібен .conf, тека або .zip").format(os.path.basename(p)), True)
+            except (OSError, zipfile.BadZipFile, RuntimeError) as e:
+                self.log(f"{os.path.basename(p)}: {e}", True)
+        if files:
+            self.call("import", self.after_import, files=files)
+        elif paths:
+            self.log(_("Конфігів .conf не знайдено"), True)
+
+    def after_import(self, m):
+        if not m["ok"]:
+            return self.log(m["error"], True)
+        for f in m["failed"][:20]:
+            self.log(_("Не додано {}: {}").format(f['title'], f['error']), not f.get("duplicate"))
+        if len(m["failed"]) > 20:
+            self.log(_("…і ще {}").format(len(m['failed']) - 20), True)
+        if m["added"]:
+            self.log(_("Додано: {}").format(len(m['added'])))
+            dropped = sorted({d for a in m["added"] for d in a["dropped"]})
+            if dropped:
+                self.log(_("Прибрано з конфігів: {}").format(", ".join(dropped)))
+        self.log(m.get("log"), True)
+        self.reload()
+
+    # ---------- видалення ----------
+    def remove_profiles(self, names):
+        if self.busy:
+            return
+
+        def done(m):
+            if not m["ok"]:
+                return self.log(m["error"], True)
+            self.log(m["log"])
+            what = (_("Видалено {}").format(titles[0]) if len(titles) == 1
+                    else _("Видалено профілів: {}").format(len(titles)))
+            self.log(what)
+            self.undo_label.set_text(what)
+            self.undo.set_reveal_child(True)
+            if self.undo_timer:
+                GLib.source_remove(self.undo_timer)
+            self.undo_timer = GLib.timeout_add_seconds(UNDO_SECONDS, self.undo_expire)
+            self.reload()
+            self.poll()
+        titles = [self.title_of(n) for n in names]
+        self.call("remove", done, names=names)
+
+    def undo_expire(self):
+        self.undo_timer = 0
+        self.undo.set_reveal_child(False)
+        self.call("purge")
+        return False
+
+    def undo_remove(self):
+        if self.undo_timer:
+            GLib.source_remove(self.undo_timer)
+            self.undo_timer = 0
+        self.undo.set_reveal_child(False)
+
+        def done(m):
+            self.log(_("Повернуто: {}").format(len(m['restored'])) if m["ok"] else m["error"], not m["ok"])
+            self.log(m.get("log"), True)
+            self.reload()
+        self.call("restore", done)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="ua.wgdeck.WGDeck")
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if win:
+            return win.present()
+        win = Window(self)
+        if "--hidden" not in sys.argv or not win.tray:
+            return win.present()
+        # Старт у трей: показати вікно, лише якщо значка так і не видно.
+        GLib.timeout_add(3000, lambda: (None if win.tray and win.tray.usable() else win.present()) and False)
+
+
+if __name__ == "__main__":
+    GLib.set_prgname("wgdeck")
+    app = App()
+    app.restart = False
+    app.run(None)
+    if app.restart:
+        os.execv(sys.executable, [sys.executable] + sys.argv)
